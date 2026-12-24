@@ -1,37 +1,39 @@
-import os
-import requests
 from dotenv import load_dotenv
+from chatbot import ChatBot
 
 load_dotenv()
 
-
-def ask_llm(prompt: str) -> str:
-    api_key = os.getenv("LLM_API_KEY", "").strip()
-    model = os.getenv("LLM_MODEL", "gemini-2.5-flash").strip()
-
-    if not api_key:
-        raise ValueError("LLM_API_KEY is missing in .env")
-
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    payload = {
-        "contents": [
-            {"parts": [{"text": prompt}]}
-        ]
-    }
-    response = requests.post(
-        url,
-        params={"key": api_key},
-        json=payload,
-        timeout=30,
-    )
-    response.raise_for_status()
-    data = response.json()
-    return data["candidates"][0]["content"]["parts"][0]["text"]
+SYSTEM_PROMPT = (
+    "You are a friendly, concise AI assistant. "
+    "Give clear, accurate answers in simple language. "
+    "If you are unsure about something, say so honestly."
+)
 
 
 def main() -> None:
-    answer = ask_llm("Explain RAG in 2 short lines.")
-    print(answer)
+    bot = ChatBot(system_instruction=SYSTEM_PROMPT, temperature=0.5)
+    print("AI Chatbot is ready! Type '/help' for commands, or 'exit' to quit.\n")
+
+    while True:
+        user_input = input("You: ").strip()
+
+        if not user_input:
+            continue
+
+        command = user_input.lower()
+        if command in {"exit", "quit"}:
+            print("Bot: Goodbye!")
+            break
+        elif command == "/help":
+            print("Commands: /help (show commands), /reset (clear memory), exit/quit\n")
+            continue
+        elif command == "/reset":
+            bot.reset()
+            print("Bot: Conversation memory cleared!\n")
+            continue
+
+        answer = bot.ask(user_input)
+        print(f"Bot: {answer}\n")
 
 
 if __name__ == "__main__":
