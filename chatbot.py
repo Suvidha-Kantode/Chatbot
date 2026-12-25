@@ -1,4 +1,5 @@
 import os
+from datetime import date
 import requests
 from search import web_search
 from weather import get_weather
@@ -66,6 +67,7 @@ class ChatBot:
         self.max_output_tokens = max_output_tokens
         self.max_history = max_history
         self.history: list[dict] = []
+        self.doc_context: str = ""
         self.url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{self.model}:generateContent"
@@ -74,10 +76,26 @@ class ChatBot:
     def reset(self) -> None:
         self.history.clear()
 
+    def set_documents(self, docs_text: str) -> None:
+        self.doc_context = docs_text
+
+ 
     def _call_api(self) -> dict:
+        full_instruction = (
+            f"{self.system_instruction}\n"
+            f"Today's date is {date.today().isoformat()}. "
+            "For any current or upcoming events, dates, or news, always use web_search."
+        )
+        if self.doc_context:
+            full_instruction += (
+                "\n\nUse the following uploaded folder files to answer "
+                "the user's questions when relevant:\n"
+                + self.doc_context
+            )
+
         payload = {
             "system_instruction": {
-                "parts": [{"text": self.system_instruction}]
+                "parts": [{"text": full_instruction}]
             },
             "contents": self.history[-self.max_history :],
             "tools": TOOLS,
