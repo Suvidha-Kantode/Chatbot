@@ -1,4 +1,5 @@
 # llm-doc-assistant
+
 My first LLM project
 
 # llm-doc-assistant
@@ -6,6 +7,7 @@ My first LLM project
 An interactive AI Chatbot built with Python, Gemini API, and FastAPI.
 
 ## Features
+
 - **Terminal & Web Chat:** Run in the terminal (`main.py`) or browser (`app.py` with FastAPI).
 - **Conversation Memory:** Maintains multi-turn context with configurable `max_history`, `temperature`, and `max_output_tokens`.
 - **Chat Commands:** Supports `/help`, `/reset` (clear memory), and `exit`/`quit`.
@@ -14,6 +16,7 @@ An interactive AI Chatbot built with Python, Gemini API, and FastAPI.
   - `search.py` — Performs live web searches using `ddgs`.
 
 ## Project Structure
+
 - `main.py` — Terminal chatbot entry point
 - `app.py` — FastAPI web UI and `/chat` API
 - `chatbot.py` — `ChatBot` class (Gemini API, memory, tools, error handling)
@@ -23,31 +26,44 @@ An interactive AI Chatbot built with Python, Gemini API, and FastAPI.
 
 ## Setup & Run
 
-1. **Create and activate a virtual environment (PowerShell):**
-   ```powershell
-   python -m venv .venv
-   .\.venv\Scripts\Activate.ps1
-   ```
+### 1. Create and activate a virtual environment (Git Bash)
 
-2. **Install dependencies:**
-   ```powershell
-   pip install -r requirements.txt
-   ```
+```bash
+python -m venv .venv
+source .venv/Scripts/activate
+```
 
-3. **Configure environment variables:**
-   Copy `.env.example` to `.env` and add your Gemini API key:
-   ```env
-   LLM_API_KEY=your_gemini_api_key_here
-   LLM_MODEL=gemini-3.5-flash-lite
-   ```
+### 2. Install dependencies
 
-4. **Run the terminal chatbot:**
-   ```powershell
-   python main.py
-   ```
+```bash
+pip install -r requirements.txt
+```
 
-5. **Or run the FastAPI Web UI:**
-   ```powershell
-   uvicorn app:app --reload
-   ```
-   Then open `http://127.0.0.1:8000` in your browser.
+### 3. Configure environment variables
+
+Copy `.env.example` to `.env` and add your Gemini API key:
+
+```bash
+cp .env.example .env
+```
+
+Open `.env` and add:
+
+```env
+LLM_API_KEY=your_gemini_api_key_here
+LLM_MODEL=gemini-3.5-flash-lite
+```
+
+### 4. Run the terminal chatbot
+
+```bash
+python main.py
+```
+
+### 5. Or run the FastAPI Web UI
+
+```bash
+uvicorn app:app --reload
+```
+
+Then open [http://127.0.0.1:8000](http://127.0.0.1:8000) in your browser.
