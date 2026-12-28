@@ -2,8 +2,6 @@ python-dotenv
 requests
 fastapi
 uvicorn
-ddgs
 python-multipart
-pypdf
-python-docx
-python-pptx
+chromadb
+pymupdf

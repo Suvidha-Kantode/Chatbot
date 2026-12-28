@@ -1,0 +1,10 @@
+Acme Study Lab - Internal Handbook
+
+Working Hours and Leave:
+Acme Study Lab offers 24 paid leave days per year. Unused leave days up to 6 days can roll over into the next year. Employees work remotely on Tuesdays and Thursdays.
+
+Hardware Stipend:
+Every new team member receives a one-time hardware stipend of $1,200 to buy a monitor, keyboard, or desk accessories. Receipts must be submitted to finance@acmestudylab.local within 30 days.
+
+Project Aurora:
+Project Aurora is our internal AI note-taking assistant. The project lead is Maya Patel, and the weekly demo happens every Friday at 3:00 PM IST.

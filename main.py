@@ -1,39 +1,347 @@
+import os
+from pathlib import Path
+from typing import Dict, List, Literal
+
+import requests
 from dotenv import load_dotenv
-from chatbot import ChatBot
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from vector_store import (
+    delete_source,
+    get_indexed_count,
+    index_pdf,
+    list_indexed_sources,
+    semantic_search,
+)
 
 load_dotenv()
 
-SYSTEM_PROMPT = (
-    "You are a friendly, concise AI assistant. "
-    "Give clear, accurate answers in simple language. "
-    "If you are unsure about something, say so honestly."
-)
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+UPLOADS_DIR = BASE_DIR / "uploads"
+UPLOADS_DIR.mkdir(exist_ok=True)
+MAX_UPLOAD_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB
+
+app = FastAPI(title="LLM Doc Assistant")
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+class ChatMessage(BaseModel):
+    role: Literal["user", "model"]
+    text: str = Field(..., max_length=20000)
+
+
+class Citation(BaseModel):
+    source: str
+    page: int
+    score: float
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(..., max_length=10000)
+    history: List[ChatMessage] = Field(default_factory=list)
+
+
+class ChatResponse(BaseModel):
+    reply: str
+    sources: List[str] = Field(default_factory=list)
+    citations: List[Citation] = Field(default_factory=list)
+    retrieval_mode: str = "none"
+
+
+def _call_gemini(contents: List[Dict]) -> str:
+    """Send conversation contents to Gemini and return the reply text."""
+    api_key = os.getenv("LLM_API_KEY", "").strip()
+    model = os.getenv("LLM_MODEL", "gemini-2.5-flash").strip()
+
+    if not api_key:
+        raise ValueError("LLM_API_KEY is missing in .env")
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    payload = {"contents": contents}
+
+    response = requests.post(
+        url,
+        params={"key": api_key},
+        json=payload,
+        timeout=30,
+    )
+
+    if not response.ok:
+        detail = response.reason
+        try:
+            err_data = response.json()
+            detail = err_data.get("error", {}).get("message", detail)
+        except ValueError:
+            pass
+        raise RuntimeError(f"Gemini API error ({response.status_code}): {detail}")
+
+    data = response.json()
+
+    candidates = data.get("candidates") or []
+    if not candidates:
+        raise RuntimeError("Gemini returned no reply.")
+
+    parts = candidates[0].get("content", {}).get("parts") or []
+    if not parts or "text" not in parts[0]:
+        raise RuntimeError("Gemini returned an unexpected response format.")
+
+    return parts[0]["text"]
+
+
+def ask_llm(prompt: str) -> str:
+    """Single-turn helper (kept in case you want a one-off question)."""
+    return _call_gemini([{"role": "user", "parts": [{"text": prompt}]}])
+
+
+def _build_rag_prompt(
+    question: str,
+    matches: List[Dict[str, object]],
+    has_documents: bool,
+) -> str:
+    """Build a prompt grounded in retrieved PDF chunks from ChromaDB."""
+    if not has_documents:
+        return question
+
+    if not matches:
+        return (
+            "You are a document-based assistant. The user has uploaded PDF documents, "
+            "and semantic search found NO relevant passages for the question below. "
+            "Only answer if it is a simple greeting (like 'hi' or 'hello') or a direct "
+            "follow-up already answered in the conversation history. "
+            "For any other question—even general knowledge facts—do NOT answer from "
+            "outside knowledge; reply clearly: 'I could not find this information in the "
+            "uploaded documents.'\n\n"
+            f"Question: {question}"
+        )
+
+    context_blocks = [
+        f"[Source: {m['source']}, Page {m['page']}]\n{m['text']}" for m in matches
+    ]
+    context_text = "\n\n".join(context_blocks)
+
+    return (
+        "You are a helpful document assistant. Answer the user's question using ONLY "
+        "the uploaded PDF context below (and prior conversation history when relevant). "
+        "If the context does not contain the answer, clearly say that you could not find "
+        "the answer in the uploaded documents. Keep answers clear and accurate.\n\n"
+        f"PDF Context:\n{context_text}\n\n"
+        f"Question: {question}"
+    )
+
+
+def _format_citations(matches: List[Dict[str, object]]) -> List[Citation]:
+    """Deduplicate retrieved chunks by (source, page) while keeping best score."""
+    seen: Dict[tuple, Citation] = {}
+    for match in matches:
+        key = (str(match["source"]), int(match["page"]))
+        score = float(match["score"])
+        if key not in seen or score > seen[key].score:
+            seen[key] = Citation(source=key[0], page=key[1], score=score)
+    return list(seen.values())
+
+
+@app.get("/")
+def serve_index() -> FileResponse:
+    """Serve the chatbot HTML page."""
+    return FileResponse(str(STATIC_DIR / "index.html"))
+
+
+@app.get("/health")
+def health_check() -> Dict[str, str]:
+    """Quick endpoint to confirm the backend server is running."""
+    return {"status": "ok"}
+
+
+@app.get("/documents")
+def list_documents() -> Dict[str, object]:
+    """List uploaded PDFs and total chunks indexed in ChromaDB."""
+    uploaded_files = sorted(p.name for p in UPLOADS_DIR.glob("*.pdf"))
+    indexed_sources = list_indexed_sources()
+    return {
+        "documents": uploaded_files,
+        "indexed_sources": indexed_sources,
+        "total_chunks": get_indexed_count(),
+    }
+
+
+@app.post("/upload")
+async def upload_pdf(file: UploadFile = File(...)) -> Dict[str, object]:
+    """Validate, save, extract, chunk, embed, and index an uploaded PDF."""
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="No file name provided.")
+
+    # Strip any folder path (e.g. "../../evil.pdf" -> "evil.pdf")
+    safe_filename = Path(file.filename).name
+    if not safe_filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Only .pdf files are allowed.")
+
+    contents = await file.read()
+    if not contents:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+    if len(contents) > MAX_UPLOAD_SIZE_BYTES:
+        raise HTTPException(status_code=400, detail="File is too large (max 10 MB).")
+
+    if not contents.startswith(b"%PDF"):
+        raise HTTPException(status_code=400, detail="Invalid PDF file.")
+
+    destination = UPLOADS_DIR / safe_filename
+    destination.write_bytes(contents)
+
+    try:
+        chunks_indexed = index_pdf(destination)
+    except ValueError as err:
+        raise HTTPException(status_code=500, detail=str(err))
+    except requests.Timeout:
+        raise HTTPException(
+            status_code=504,
+            detail="Embedding request timed out while indexing the PDF. Please try again.",
+        )
+    except (requests.RequestException, RuntimeError) as err:
+        raise HTTPException(status_code=502, detail=str(err))
+
+    if chunks_indexed == 0:
+        destination.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=400,
+            detail="No readable text found in this PDF (it may be a scanned image).",
+        )
+
+    return {
+        "message": "PDF uploaded and indexed successfully.",
+        "filename": safe_filename,
+        "size_bytes": len(contents),
+        "chunks_indexed": chunks_indexed,
+    }
+
+
+@app.delete("/documents/{filename}")
+def remove_document(filename: str) -> Dict[str, object]:
+    """Delete an uploaded PDF from disk and remove its chunks from ChromaDB."""
+    safe_filename = Path(filename).name
+    file_path = UPLOADS_DIR / safe_filename
+
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    file_path.unlink()
+    delete_source(safe_filename)
+    return {
+        "message": f"Removed {safe_filename}.",
+        "filename": safe_filename,
+        "total_chunks": get_indexed_count(),
+    }
+
+
+@app.post("/chat", response_model=ChatResponse)
+def chat_endpoint(request: ChatRequest) -> ChatResponse:
+    """Handle multi-turn RAG chat requests using ChromaDB + Gemini."""
+    clean_message = request.message.strip()
+    if not clean_message:
+        raise HTTPException(status_code=400, detail="Message cannot be empty.")
+
+    try:
+        has_documents = get_indexed_count() > 0
+        matches = semantic_search(clean_message, top_k=4) if has_documents else []
+    except ValueError as err:
+        raise HTTPException(status_code=500, detail=str(err))
+    except requests.Timeout:
+        raise HTTPException(
+            status_code=504,
+            detail="Embedding request timed out. Please try again.",
+        )
+    except (requests.RequestException, RuntimeError) as err:
+        raise HTTPException(status_code=502, detail=str(err))
+
+    citations = _format_citations(matches)
+    sources = [f"{c.source} (p. {c.page})" for c in citations]
+    retrieval_mode = "chromadb" if matches else "none"
+    final_prompt = _build_rag_prompt(clean_message, matches, has_documents)
+
+    contents: List[Dict] = []
+    for item in request.history:
+        text = item.text.strip()
+        if text:
+            contents.append({"role": item.role, "parts": [{"text": text}]})
+
+    contents.append({"role": "user", "parts": [{"text": final_prompt}]})
+
+    try:
+        reply = _call_gemini(contents)
+    except ValueError as err:
+        raise HTTPException(status_code=500, detail=str(err))
+    except requests.Timeout:
+        raise HTTPException(
+            status_code=504,
+            detail="Request to Gemini timed out. Please try again.",
+        )
+    except requests.RequestException as err:
+        raise HTTPException(status_code=502, detail=f"Network error: {err}")
+    except RuntimeError as err:
+        raise HTTPException(status_code=502, detail=str(err))
+
+    if "could not find" in reply.lower() and "uploaded documents" in reply.lower():
+        citations = []
+        sources = []
+        retrieval_mode = "none"
+
+    return ChatResponse(
+        reply=reply,
+        sources=sources,
+        citations=citations,
+        retrieval_mode=retrieval_mode,
+    )
 
 
 def main() -> None:
-    bot = ChatBot(system_instruction=SYSTEM_PROMPT, temperature=0.5)
-    print("AI Chatbot is ready! Type '/help' for commands, or 'exit' to quit.\n")
+    print("Gemini Terminal Chatbot")
+    print("Type 'clear' to reset chat, or 'exit' to quit.\n")
+
+    history: List[Dict] = []
 
     while True:
-        user_input = input("You: ").strip()
+        try:
+            user_input = input("You: ").strip()
+        except (KeyboardInterrupt, EOFError):
+            print("\nBye!")
+            break
 
         if not user_input:
             continue
 
         command = user_input.lower()
-        if command in {"exit", "quit"}:
-            print("Bot: Goodbye!")
+        if command in ("exit", "quit"):
+            print("Bye!")
             break
-        elif command == "/help":
-            print("Commands: /help (show commands), /reset (clear memory), exit/quit\n")
-            continue
-        elif command == "/reset":
-            bot.reset()
-            print("Bot: Conversation memory cleared!\n")
+
+        if command == "clear":
+            history.clear()
+            print("Chat history cleared.\n")
             continue
 
-        answer = bot.ask(user_input)
-        print(f"Bot: {answer}\n")
+        # Add your message temporarily so we only save it if Gemini replies
+        request_contents = history + [
+            {"role": "user", "parts": [{"text": user_input}]}
+        ]
+
+        try:
+            reply = _call_gemini(request_contents)
+        except requests.Timeout:
+            print("Error: Request timed out. Please try again.\n")
+            continue
+        except (requests.RequestException, ValueError, RuntimeError) as err:
+            print(f"Error: {err}\n")
+            continue
+
+        print(f"AI: {reply}\n")
+
+        # Save both turns so Gemini remembers the conversation
+        history.append({"role": "user", "parts": [{"text": user_input}]})
+        history.append({"role": "model", "parts": [{"text": reply}]})
 
 
 if __name__ == "__main__":
