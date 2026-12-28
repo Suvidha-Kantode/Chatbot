@@ -225,3 +225,5 @@ __marimo__/
 __pycache__/
 .venv/
 *.pyc
+uploads/
+chroma_db/
