@@ -1,6 +1,7 @@
 import os
 import requests
 from dotenv import load_dotenv
+from chatbot import ChatBot
 
 load_dotenv()
 
