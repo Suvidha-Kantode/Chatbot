@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LLM Doc Assistant</title>
+    <link rel="stylesheet" href="/static/styles.css?v=4" />
+</head>
+
+<body>
+    <div class="app-shell">
+        <!-- COLUMN 1: Left Navigation & Chat History Sidebar -->
+        <aside class="sidebar">
+            <div class="workspace-profile">
+                <div class="profile-avatar">DA</div>
+                <span class="profile-name">Doc Assistant</span>
+            </div>
+
+            <div class="nav-group">
+                <p class="nav-label">Workspace</p>
+                <button type="button" class="nav-item active">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+                        <path d="M3 10.5L12 3l9 7.5V21a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"></path>
+                    </svg>
+                    <span>Home</span>
+                </button>
+                <button type="button" class="nav-item" id="mobile-toggle-btn">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+                        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                        <path d="M14 2v6h6"></path>
+                    </svg>
+                    <span>Knowledge Base</span>
+                </button>
+            </div>
+
+            <div class="nav-group nav-grow">
+                <p class="nav-label">Chat History</p>
+                <ul id="conversation-list" class="conversation-list">
+                    <!-- JS populates previous chats here -->
+                </ul>
+            </div>
+
+            <button type="button" class="nav-item settings-btn">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+                    <circle cx="12" cy="12" r="3"></circle>
+                    <path
+                        d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z">
+                    </path>
+                </svg>
+                <span>Settings</span>
+            </button>
+        </aside>
+
+        <!-- COLUMN 2: Upload Knowledge & Document Table -->
+        <section class="knowledge-panel">
+            <h2 class="panel-title">Upload Knowledge</h2>
+
+            <input id="pdf-input" type="file" accept=".pdf,application/pdf" class="hidden" />
+            <div id="drop-zone" class="drop-zone" role="button" tabindex="0">
+                <div class="drop-zone-icon">
+                    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                        <polyline points="17 8 12 3 7 8"></polyline>
+                        <line x1="12" y1="3" x2="12" y2="15"></line>
+                    </svg>
+                </div>
+                <p class="drop-zone-title">Click to upload or drag and drop</p>
+                <p class="drop-zone-hint">PDF (max. 10MB)</p>
+            </div>
+
+            <div id="upload-status" class="upload-status hidden"></div>
+
+            <div class="kb-toolbar">
+                <div class="breadcrumb">
+                    <span class="muted">Home</span>
+                    <span class="muted">&rsaquo;</span>
+                    <strong>Knowledge Base</strong>
+                </div>
+                <button id="add-new-btn" type="button" class="add-new-btn">+ Add New</button>
+            </div>
+
+            <div class="docs-table-header">
+                <span>FILE NAME</span>
+                <span>STATUS</span>
+                <span>ADDED</span>
+                <span>ACTION</span>
+            </div>
+
+            <div id="docs-list" class="docs-list">
+                <!-- JS renders uploaded PDF rows here -->
+            </div>
+        </section>
+
+        <!-- COLUMN 3: AI Assistant Chat -->
+        <section class="chat-panel">
+            <header class="chat-header">
+                <div class="assistant-info">
+                    <div class="ai-avatar">AI</div>
+                    <div>
+                        <h1>AI Assistant</h1>
+                        <p class="rag-status">
+                            <span class="status-dot"></span>
+                            RAG Active
+                        </p>
+                    </div>
+                </div>
+                <div class="header-actions">
+                    <button id="history-btn" type="button" class="icon-btn" title="Chat History"
+                        aria-label="Open chat history">
+                        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor"
+                            stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <circle cx="12" cy="12" r="9"></circle>
+                            <polyline points="12 7 12 12 15.5 14"></polyline>
+                        </svg>
+                    </button>
+                    <button id="new-chat-btn" type="button" class="icon-btn" title="New conversation"
+                        aria-label="New conversation">
+                        +
+                    </button>
+                </div>
+            </header>
+
+            <main id="chat-messages" class="chat-messages">
+                <div class="msg-row assistant">
+                    <div class="msg-avatar ai">AI</div>
+                    <div class="msg-body">
+                        <div class="message assistant">Hello! Upload a PDF on the left and ask me anything about your
+                            documents.</div>
+                        <span class="msg-time">Just now</span>
+                    </div>
+                </div>
+            </main>
+
+            <div id="loading-indicator" class="loading hidden">Thinking...</div>
+            <div id="error-banner" class="error-banner hidden" role="alert"></div>
+
+            <footer class="chat-footer">
+                <form id="chat-form" class="chat-form">
+                    <textarea id="message-input" rows="1" placeholder="Ask a question about your documents..."
+                        required></textarea>
+                    <button id="send-btn" type="submit" class="send-btn" title="Send" aria-label="Send message">
+                        <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
+                            <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"></path>
+                        </svg>
+                    </button>
+                </form>
+                <p class="disclaimer">AI can make mistakes. Verify important information.</p>
+            </footer>
+        </section>
+    </div>
+
+    <!-- History Slide-Over Drawer -->
+    <div id="history-modal" class="history-modal hidden" role="dialog" aria-modal="true" aria-label="Chat History">
+        <div id="history-backdrop" class="history-backdrop"></div>
+        <aside class="history-drawer">
+            <div class="history-header">
+                <h3>Chat History</h3>
+                <button id="history-close-btn" type="button" class="icon-btn" aria-label="Close history">&times;</button>
+            </div>
+            <input id="history-search" type="search" class="history-search" placeholder="Search conversations..." />
+            <div id="history-groups" class="history-groups"></div>
+        </aside>
+    </div>
+
+    <script src="/static/app.js?v=4"></script>
+</body>
+
+</html>
