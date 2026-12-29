@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 from typing import Dict, List, Literal
+from chatbot import ChatBot
 
 import requests
 from dotenv import load_dotenv
@@ -239,7 +240,7 @@ def remove_document(filename: str) -> Dict[str, object]:
 
 @app.post("/chat", response_model=ChatResponse)
 def chat_endpoint(request: ChatRequest) -> ChatResponse:
-    """Handle multi-turn RAG chat requests using ChromaDB + Gemini."""
+    """Handle multi-turn RAG chat requests using ChromaDB + ChatBot."""
     clean_message = request.message.strip()
     if not clean_message:
         raise HTTPException(status_code=400, detail="Message cannot be empty.")
@@ -260,34 +261,30 @@ def chat_endpoint(request: ChatRequest) -> ChatResponse:
     citations = _format_citations(matches)
     sources = [f"{c.source} (p. {c.page})" for c in citations]
     retrieval_mode = "chromadb" if matches else "none"
-    final_prompt = _build_rag_prompt(clean_message, matches, has_documents)
 
-    contents: List[Dict] = []
+    bot = ChatBot(
+        system_instruction=(
+            "You are a friendly, concise AI assistant. "
+            "If uploaded document excerpts are provided, use them as helpful context. "
+            "If the document is a question bank or does not contain the answer, "
+            "answer the question using your own knowledge or web_search."
+        ),
+        temperature=0.5,
+    )
+
     for item in request.history:
         text = item.text.strip()
         if text:
-            contents.append({"role": item.role, "parts": [{"text": text}]})
+            bot.history.append({"role": item.role, "parts": [{"text": text}]})
 
-    contents.append({"role": "user", "parts": [{"text": final_prompt}]})
-
-    try:
-        reply = _call_gemini(contents)
-    except ValueError as err:
-        raise HTTPException(status_code=500, detail=str(err))
-    except requests.Timeout:
-        raise HTTPException(
-            status_code=504,
-            detail="Request to Gemini timed out. Please try again.",
+    if matches:
+        doc_text = "\n\n".join(
+            f"[{m.get('source', 'doc')} p.{m.get('page', '?')}] {m.get('text', '')}"
+            for m in matches
         )
-    except requests.RequestException as err:
-        raise HTTPException(status_code=502, detail=f"Network error: {err}")
-    except RuntimeError as err:
-        raise HTTPException(status_code=502, detail=str(err))
+        bot.set_documents(doc_text)
 
-    if "could not find" in reply.lower() and "uploaded documents" in reply.lower():
-        citations = []
-        sources = []
-        retrieval_mode = "none"
+    reply = bot.ask(clean_message)
 
     return ChatResponse(
         reply=reply,
