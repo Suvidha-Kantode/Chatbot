@@ -4,4 +4,9 @@ fastapi
 uvicorn
 pypdf
 python-multipart
+python-docx
+python-pptx
 sqlalchemy
+chromadb
+pymupdf
+ddgs

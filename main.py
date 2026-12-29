@@ -1,14 +1,15 @@
 import os
+
 import requests
 from dotenv import load_dotenv
-from chatbot import ChatBot
 
 load_dotenv()
 
 
-def ask_llm(prompt: str) -> str:
+def _call_gemini(contents: list[dict]) -> str:
+    """Send Gemini contents payload safely using the x-goog-api-key header."""
     api_key = os.getenv("LLM_API_KEY", "").strip()
-    model = os.getenv("LLM_MODEL", "gemini-3.5-flash-lite").strip()
+    model = os.getenv("LLM_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
 
     if not api_key:
         raise ValueError("LLM_API_KEY is missing in .env")
@@ -18,11 +19,7 @@ def ask_llm(prompt: str) -> str:
         "x-goog-api-key": api_key,
         "Content-Type": "application/json",
     }
-    payload = {
-        "contents": [
-            {"parts": [{"text": prompt}]}
-        ]
-    }
+    payload = {"contents": contents}
 
     try:
         response = requests.post(
@@ -47,7 +44,7 @@ def ask_llm(prompt: str) -> str:
         except ValueError:
             error_message = response.text.strip()[:300] or error_message
 
-        # Safety net: hide the key if an error message ever echoes it back
+        # Safety net: hide the key if an upstream error ever echoes it back
         error_message = error_message.replace(api_key, "[REDACTED]")
         raise RuntimeError(f"Gemini API error ({response.status_code}): {error_message}")
 
@@ -68,6 +65,11 @@ def ask_llm(prompt: str) -> str:
         raise RuntimeError("Gemini API returned an empty answer.")
 
     return answer
+
+
+def ask_llm(prompt: str) -> str:
+    """Single-turn helper that sends a text prompt to Gemini and returns the reply."""
+    return _call_gemini([{"role": "user", "parts": [{"text": prompt}]}])
 
 
 def main() -> None:

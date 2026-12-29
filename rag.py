@@ -1,9 +1,21 @@
 import math
 import os
+import re
+from pathlib import Path
+
 import requests
 from dotenv import load_dotenv
 
 load_dotenv()
+
+DOCS_DIR = Path(__file__).resolve().parent / "docs"
+KEYWORD_EXTENSIONS = {".txt", ".md"}
+STOP_WORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does",
+    "for", "from", "how", "i", "in", "is", "it", "many", "me", "my", "of",
+    "on", "or", "our", "that", "the", "this", "to", "what", "when", "where",
+    "who", "why", "with", "your",
+}
 
 
 def chunk_text(text: str, chunk_size: int = 1000, overlap: int = 150) -> list[str]:
@@ -28,7 +40,11 @@ def chunk_text(text: str, chunk_size: int = 1000, overlap: int = 150) -> list[st
 
 def get_embedding(text: str, task_type: str = "RETRIEVAL_DOCUMENT") -> list[float]:
     api_key = os.getenv("LLM_API_KEY", "").strip()
-    model = os.getenv("EMBEDDING_MODEL", "gemini-embedding-001").strip()
+    model = (
+        os.getenv("EMBEDDING_MODEL")
+        or os.getenv("LLM_EMBED_MODEL")
+        or "gemini-embedding-001"
+    ).strip()
 
     if not api_key:
         raise ValueError("LLM_API_KEY is missing in .env")
@@ -107,7 +123,10 @@ def retrieve_top_chunks(
         scored.append((score, item))
 
     scored.sort(key=lambda pair: pair[0], reverse=True)
-    return [item for _, item in scored[:top_k]]
+    return [
+        {**item, "score": round(score, 4)}
+        for score, item in scored[:top_k]
+    ]
 
 
 def format_history(history: list[dict] | None) -> str:
@@ -116,8 +135,9 @@ def format_history(history: list[dict] | None) -> str:
 
     lines: list[str] = []
     for msg in history[-6:]:
-        role = "User" if msg.get("role") == "user" else "Assistant"
-        text = str(msg.get("text", "")).strip()
+        raw_role = msg.get("role")
+        role = "User" if raw_role == "user" else "Assistant"
+        text = str(msg.get("text") or msg.get("content") or "").strip()
         if text:
             lines.append(f"{role}: {text}")
 
@@ -138,8 +158,8 @@ def build_rag_prompt(
         return (
             "You are a helpful, friendly Document Assistant.\n"
             "No document has been uploaded yet. Answer the user's question helpfully using "
-            "your general knowledge, and briefly mention that they can upload a PDF, TXT, or MD "
-            "file anytime for document-specific answers.\n\n"
+            "your general knowledge, and briefly mention that they can upload a PDF, DOCX, PPTX, "
+            "TXT, MD, or code file anytime for document-specific answers.\n\n"
             f"{history_section}"
             f"User question: {question}"
         )
@@ -163,3 +183,37 @@ def build_rag_prompt(
         f"Document excerpts:\n{context}\n\n"
         f"User question: {question}"
     )
+
+
+# --- Optional keyword-overlap fallback preserved from the incoming chatbot branch ---
+
+def _tokenize(text: str) -> set[str]:
+    words = re.findall(r"[a-z0-9]+", text.lower())
+    return {word for word in words if word not in STOP_WORDS}
+
+
+def retrieve_relevant_chunks(
+    query: str,
+    top_k: int = 3,
+    docs_dir: Path = DOCS_DIR,
+) -> list[dict[str, str]]:
+    """Keyword-overlap search over .txt and .md files in docs/ (no API key needed)."""
+    if not docs_dir.exists():
+        return []
+
+    query_words = _tokenize(query)
+    if not query_words:
+        return []
+
+    scored: list[tuple[int, dict[str, str]]] = []
+    for file_path in sorted(docs_dir.iterdir()):
+        if not file_path.is_file() or file_path.suffix.lower() not in KEYWORD_EXTENSIONS:
+            continue
+        content = file_path.read_text(encoding="utf-8", errors="replace").strip()
+        for chunk in chunk_text(content, chunk_size=250, overlap=50):
+            score = len(query_words & _tokenize(chunk))
+            if score > 0:
+                scored.append((score, {"source": file_path.name, "text": chunk}))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [chunk for _, chunk in scored[:top_k]]
