@@ -3,8 +3,6 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Dict, List, Literal, Optional
 from chatbot import ChatBot
-from history import history_service
-from history.routes import router as history_router
 
 import requests
 from dotenv import load_dotenv
@@ -313,19 +311,17 @@ def chat_endpoint(request: ChatRequest) -> ChatResponse:
         )
         bot.set_documents(doc_text)
 
-    conv_id = request.conversation_id
-    if conv_id is None or history_service.get_conversation(conv_id) is None:
-        convs = history_service.list_conversations()
-        if convs:
-            conv_id = convs[0]["id"]
-        else:
-            conv_id = history_service.create_conversation(clean_message[:30])["id"]
-
-    history_service.add_message(conv_id, "user", clean_message)
     reply = bot.ask(clean_message)
-    history_service.add_message(conv_id, "assistant", reply)
 
     saved_conversation_id = request.conversation_id
+    if conv is None:
+        convs = history_service.list_conversations()
+        if convs:
+            conv = history_service.get_conversation(convs[0]["id"])
+        else:
+            title = clean_message if len(clean_message) <= 28 else f"{clean_message[:28]}..."
+            conv = history_service.create_conversation(title)
+
     if conv is not None:
         history_service.add_message(conv["id"], "user", clean_message)
         history_service.add_message(conv["id"], "assistant", reply)
