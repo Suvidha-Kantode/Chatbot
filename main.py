@@ -1,6 +1,7 @@
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Dict, List, Literal
+from typing import Dict, List, Literal, Optional
 from chatbot import ChatBot
 from history import history_service
 from history.routes import router as history_router
@@ -12,6 +13,9 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from database.connection import init_db
+from history import history_service
+from history.routes import router as history_router
 from vector_store import (
     delete_source,
     get_indexed_count,
@@ -28,9 +32,16 @@ UPLOADS_DIR = BASE_DIR / "uploads"
 UPLOADS_DIR.mkdir(exist_ok=True)
 MAX_UPLOAD_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB
 
-app = FastAPI(title="LLM Doc Assistant")
-app.include_router(history_router)
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()
+    yield
+
+
+app = FastAPI(title="LLM Doc Assistant", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+app.include_router(history_router)
 
 
 class ChatMessage(BaseModel):
@@ -47,7 +58,7 @@ class Citation(BaseModel):
 class ChatRequest(BaseModel):
     message: str = Field(..., max_length=10000)
     history: List[ChatMessage] = Field(default_factory=list)
-    conversation_id: int | None = None
+    conversation_id: Optional[int] = None
 
 
 class ChatResponse(BaseModel):
@@ -55,6 +66,7 @@ class ChatResponse(BaseModel):
     sources: List[str] = Field(default_factory=list)
     citations: List[Citation] = Field(default_factory=list)
     retrieval_mode: str = "none"
+    conversation_id: Optional[int] = None
 
 
 def _call_gemini(contents: List[Dict]) -> str:
@@ -244,10 +256,16 @@ def remove_document(filename: str) -> Dict[str, object]:
 
 @app.post("/chat", response_model=ChatResponse)
 def chat_endpoint(request: ChatRequest) -> ChatResponse:
-    """Handle multi-turn RAG chat requests using ChromaDB + ChatBot."""
+    """Handle multi-turn RAG chat requests using ChromaDB + ChatBot + SQLite history."""
     clean_message = request.message.strip()
     if not clean_message:
         raise HTTPException(status_code=400, detail="Message cannot be empty.")
+
+    conv = None
+    if request.conversation_id is not None:
+        conv = history_service.get_conversation(request.conversation_id)
+        if conv is None:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
 
     try:
         has_documents = get_indexed_count() > 0
@@ -276,10 +294,17 @@ def chat_endpoint(request: ChatRequest) -> ChatResponse:
         temperature=0.5,
     )
 
-    for item in request.history:
-        text = item.text.strip()
-        if text:
-            bot.history.append({"role": item.role, "parts": [{"text": text}]})
+    if request.history:
+        for item in request.history:
+            text = item.text.strip()
+            if text:
+                bot.history.append({"role": item.role, "parts": [{"text": text}]})
+    elif conv is not None:
+        for msg in conv.get("messages", []):
+            role = "model" if msg["role"] == "assistant" else "user"
+            text = str(msg["content"]).strip()
+            if text:
+                bot.history.append({"role": role, "parts": [{"text": text}]})
 
     if matches:
         doc_text = "\n\n".join(
@@ -300,11 +325,21 @@ def chat_endpoint(request: ChatRequest) -> ChatResponse:
     reply = bot.ask(clean_message)
     history_service.add_message(conv_id, "assistant", reply)
 
+    saved_conversation_id = request.conversation_id
+    if conv is not None:
+        history_service.add_message(conv["id"], "user", clean_message)
+        history_service.add_message(conv["id"], "assistant", reply)
+        if conv["title"] in {"New Chat", "New Conversation"} and not conv.get("messages"):
+            title = clean_message if len(clean_message) <= 28 else f"{clean_message[:28]}..."
+            history_service.rename_conversation(conv["id"], title)
+        saved_conversation_id = conv["id"]
+
     return ChatResponse(
         reply=reply,
         sources=sources,
         citations=citations,
         retrieval_mode=retrieval_mode,
+        conversation_id=saved_conversation_id,
     )
 
 
