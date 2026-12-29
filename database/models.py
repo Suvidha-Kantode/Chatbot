@@ -1,13 +1,17 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from database.connection import Base
 
+IST = timezone(timedelta(hours=5, minutes=30))
+
 
 def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    # Returns IST (UTC+5:30) so timestamps match local time in DB Browser and VS Code.
+    # Kept named `utc_now` to stay compatible with existing imports in crud.py.
+    return datetime.now(IST)
 
 
 class Conversation(Base):

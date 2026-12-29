@@ -22,9 +22,8 @@ const historyGroups = document.getElementById("history-groups");
 
 const WELCOME_MESSAGE =
     "Hello! Upload a PDF on the left and ask me anything about your documents.";
-const STORAGE_KEY = "llm_doc_assistant_conversations_v1";
 
-// Temporary browser-side chat storage until Teammates 2 & 3 connect SQLite /conversations
+// Conversations are persisted in SQLite via /conversations
 let conversations = [];
 let activeConversationId = null;
 
@@ -39,68 +38,119 @@ function formatTime(isoString) {
     return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
-function loadConversationsFromStorage() {
-    try {
-        const raw = localStorage.getItem(STORAGE_KEY);
-        const parsed = raw ? JSON.parse(raw) : [];
-        if (Array.isArray(parsed) && parsed.length > 0) {
-            conversations = parsed;
-            activeConversationId = conversations[0].id;
-            return;
-        }
-    } catch (err) {
-        // Ignore broken localStorage data and start fresh
-    }
-    createConversation();
-}
-
-function saveConversationsToStorage() {
-    try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(conversations));
-    } catch (err) {
-        // Ignore storage quota errors
-    }
-}
-
 function getActiveConversation() {
     return conversations.find((c) => c.id === activeConversationId) || null;
 }
 
-// Swap these helpers with POST/GET/DELETE /conversations once SQLite API is ready
-function createConversation() {
-    const newConv = {
-        id: Date.now(),
-        title: "New Chat",
-        updatedAt: new Date().toISOString(),
-        messages: [],
-    };
-    conversations.unshift(newConv);
-    activeConversationId = newConv.id;
-    saveConversationsToStorage();
-    renderConversationList();
-    renderActiveMessages();
-    clearError();
-    messageInput.focus();
+async function loadConversationsFromServer() {
+    try {
+        const response = await fetch("/conversations");
+        if (!response.ok) {
+            showError("Could not load chat history from the database.");
+            return;
+        }
+        const rows = await response.json();
+        conversations = Array.isArray(rows)
+            ? rows.map((c) => ({
+                  id: c.id,
+                  title: c.title,
+                  updatedAt: c.updated_at,
+                  messages: [],
+              }))
+            : [];
+
+        if (conversations.length === 0) {
+            await createConversation();
+            return;
+        }
+
+        await selectConversation(conversations[0].id);
+    } catch (err) {
+        showError("Could not reach the server. Make sure FastAPI is running.");
+    }
 }
 
-function selectConversation(id) {
+async function createConversation() {
+    clearError();
+    try {
+        const response = await fetch("/conversations", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ title: "New Chat" }),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+            showError(data.detail || "Could not create a new conversation.");
+            return;
+        }
+        const newConv = {
+            id: data.id,
+            title: data.title,
+            updatedAt: data.updated_at,
+            messages: [],
+        };
+        conversations.unshift(newConv);
+        activeConversationId = newConv.id;
+        renderConversationList();
+        renderActiveMessages();
+        messageInput.focus();
+    } catch (err) {
+        showError("Could not reach the server to create a conversation.");
+    }
+}
+
+async function selectConversation(id) {
     activeConversationId = id;
+    clearError();
+    try {
+        const response = await fetch(`/conversations/${id}`);
+        if (response.ok) {
+            const data = await response.json();
+            const conv = conversations.find((c) => c.id === id);
+            if (conv) {
+                conv.title = data.title;
+                conv.updatedAt = data.updated_at;
+                conv.messages = Array.isArray(data.messages)
+                    ? data.messages.map((m) => ({
+                          role: m.role === "assistant" ? "model" : m.role,
+                          text: m.content,
+                          sources: [],
+                          timestamp: m.created_at,
+                      }))
+                    : [];
+            }
+        }
+    } catch (err) {
+        showError("Could not load messages for this conversation.");
+    }
     renderConversationList();
     renderActiveMessages();
-    clearError();
     messageInput.focus();
 }
 
-function deleteConversation(id) {
+async function deleteConversation(id) {
+    clearError();
+    try {
+        const response = await fetch(`/conversations/${id}`, { method: "DELETE" });
+        if (!response.ok) {
+            const data = await response.json().catch(() => ({}));
+            showError(data.detail || "Could not delete conversation.");
+            return;
+        }
+    } catch (err) {
+        showError("Could not reach the server to delete the conversation.");
+        return;
+    }
+
     conversations = conversations.filter((c) => c.id !== id);
     if (conversations.length === 0) {
-        createConversation();
+        await createConversation();
         return;
     }
     if (activeConversationId === id) {
-        activeConversationId = conversations[0].id;
+        await selectConversation(conversations[0].id);
+        return;
     }
-    saveConversationsToStorage();
     renderConversationList();
     renderActiveMessages();
 }
@@ -390,11 +440,14 @@ chatForm.addEventListener("submit", async (event) => {
         return;
     }
 
-    const conv = getActiveConversation();
-    if (!conv) {
-        createConversation();
+    let activeConv = getActiveConversation();
+    if (!activeConv) {
+        await createConversation();
+        activeConv = getActiveConversation();
+        if (!activeConv) {
+            return;
+        }
     }
-    const activeConv = getActiveConversation();
     const nowIso = new Date().toISOString();
 
     // History sent to backend (excludes the new message we are sending now)
@@ -415,6 +468,7 @@ chatForm.addEventListener("submit", async (event) => {
             body: JSON.stringify({
                 message,
                 history: historyPayload,
+                conversation_id: activeConv.id,
             }),
         });
 
@@ -431,8 +485,11 @@ chatForm.addEventListener("submit", async (event) => {
         const sources = data.sources || [];
         appendMessageElement("assistant", data.reply, sources, formatTime(replyIso));
 
-        // Update chat title from the first question
-        if (activeConv.messages.length === 0) {
+        // Update chat title from the first question (matches backend auto-title)
+        if (
+            activeConv.messages.length === 0 &&
+            (activeConv.title === "New Chat" || activeConv.title === "New Conversation")
+        ) {
             activeConv.title = message.length > 28 ? `${message.slice(0, 28)}...` : message;
         }
 
@@ -445,7 +502,6 @@ chatForm.addEventListener("submit", async (event) => {
         });
         activeConv.updatedAt = replyIso;
 
-        saveConversationsToStorage();
         renderConversationList();
     } catch (err) {
         showError("Could not reach the server. Make sure FastAPI is running.");
@@ -470,7 +526,7 @@ mobileToggleBtn.addEventListener("click", () => {
 });
 
 // ===== INIT =====
-loadConversationsFromStorage();
+loadConversationsFromServer();
 refreshDocuments();
 
 // ===== HISTORY DRAWER ("Today", "Yesterday", "X days ago") =====
@@ -592,15 +648,15 @@ function renderHistoryModal(filterText = "") {
             delBtn.style.opacity = "1";
             delBtn.title = "Delete conversation";
             delBtn.textContent = "×";
-            delBtn.addEventListener("click", (event) => {
+            delBtn.addEventListener("click", async (event) => {
                 event.stopPropagation();
-                deleteConversation(conv.id);
+                await deleteConversation(conv.id);
                 renderHistoryModal(historySearch.value);
             });
             row.appendChild(delBtn);
 
-            row.addEventListener("click", () => {
-                selectConversation(conv.id);
+            row.addEventListener("click", async () => {
+                await selectConversation(conv.id);
                 closeHistoryModal();
             });
 
