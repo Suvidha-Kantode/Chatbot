@@ -2,6 +2,8 @@ import os
 from pathlib import Path
 from typing import Dict, List, Literal
 from chatbot import ChatBot
+from history import history_service
+from history.routes import router as history_router
 
 import requests
 from dotenv import load_dotenv
@@ -27,6 +29,7 @@ UPLOADS_DIR.mkdir(exist_ok=True)
 MAX_UPLOAD_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB
 
 app = FastAPI(title="LLM Doc Assistant")
+app.include_router(history_router)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
@@ -44,6 +47,7 @@ class Citation(BaseModel):
 class ChatRequest(BaseModel):
     message: str = Field(..., max_length=10000)
     history: List[ChatMessage] = Field(default_factory=list)
+    conversation_id: int | None = None
 
 
 class ChatResponse(BaseModel):
@@ -284,7 +288,17 @@ def chat_endpoint(request: ChatRequest) -> ChatResponse:
         )
         bot.set_documents(doc_text)
 
+    conv_id = request.conversation_id
+    if conv_id is None or history_service.get_conversation(conv_id) is None:
+        convs = history_service.list_conversations()
+        if convs:
+            conv_id = convs[0]["id"]
+        else:
+            conv_id = history_service.create_conversation(clean_message[:30])["id"]
+
+    history_service.add_message(conv_id, "user", clean_message)
     reply = bot.ask(clean_message)
+    history_service.add_message(conv_id, "assistant", reply)
 
     return ChatResponse(
         reply=reply,
