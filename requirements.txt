@@ -10,3 +10,4 @@ sqlalchemy
 chromadb
 pymupdf
 ddgs
+psycopg2-binary
