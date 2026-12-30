@@ -21,32 +21,27 @@ const historySearch = document.getElementById("history-search");
 const historyGroups = document.getElementById("history-groups");
 
 const WELCOME_MESSAGE =
-    "Hello! Upload a document on the left or ask me anything—your conversations are saved in SQLite.";
-const SUPPORTED_EXTENSIONS = new Set([
-    ".pdf", ".docx", ".pptx", ".txt", ".md", ".py",
-    ".json", ".csv", ".html", ".css", ".js", ".yml", ".yaml",
-]);
+    "Hello! Upload a PDF on the left and ask me anything about your documents.";
 
+// Conversations are persisted in SQLite via /conversations
 let conversations = [];
 let activeConversationId = null;
 
 function formatTime(isoString) {
-    if (!isoString) return "Just now";
+    if (!isoString) {
+        return "Just now";
+    }
     const date = new Date(isoString);
-    if (Number.isNaN(date.getTime())) return "Just now";
+    if (Number.isNaN(date.getTime())) {
+        return "Just now";
+    }
     return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-}
-
-function getFileExtension(filename) {
-    const idx = filename.lastIndexOf(".");
-    return idx === -1 ? "" : filename.slice(idx).toLowerCase();
 }
 
 function getActiveConversation() {
     return conversations.find((c) => c.id === activeConversationId) || null;
 }
 
-// ===== CONVERSATIONS (SQLite via /conversations API) =====
 async function loadConversationsFromServer() {
     try {
         const response = await fetch("/conversations");
@@ -70,7 +65,7 @@ async function loadConversationsFromServer() {
         }
 
         await selectConversation(conversations[0].id);
-    } catch {
+    } catch (err) {
         showError("Could not reach the server. Make sure FastAPI is running.");
     }
 }
@@ -88,7 +83,6 @@ async function createConversation() {
             showError(data.detail || "Could not create a new conversation.");
             return;
         }
-
         const newConv = {
             id: data.id,
             title: data.title,
@@ -100,44 +94,38 @@ async function createConversation() {
         renderConversationList();
         renderActiveMessages();
         messageInput.focus();
-    } catch {
+    } catch (err) {
         showError("Could not reach the server to create a conversation.");
     }
 }
 
 async function selectConversation(id) {
+    activeConversationId = id;
     clearError();
     try {
         const response = await fetch(`/conversations/${id}`);
-        if (!response.ok) {
-            showError("Could not load selected conversation.");
-            return;
+        if (response.ok) {
+            const data = await response.json();
+            const conv = conversations.find((c) => c.id === id);
+            if (conv) {
+                conv.title = data.title;
+                conv.updatedAt = data.updated_at;
+                conv.messages = Array.isArray(data.messages)
+                    ? data.messages.map((m) => ({
+                          role: m.role === "assistant" ? "model" : m.role,
+                          text: m.content,
+                          sources: [],
+                          timestamp: m.created_at,
+                      }))
+                    : [];
+            }
         }
-        const data = await response.json();
-        activeConversationId = data.id;
-
-        const target = conversations.find((c) => c.id === data.id);
-        const mappedMessages = Array.isArray(data.messages)
-            ? data.messages.map((m) => ({
-                  role: m.role,
-                  text: m.content,
-                  sources: [],
-                  timestamp: m.created_at,
-              }))
-            : [];
-
-        if (target) {
-            target.title = data.title;
-            target.updatedAt = data.updated_at;
-            target.messages = mappedMessages;
-        }
-
-        renderConversationList();
-        renderActiveMessages();
-        messageInput.focus();
-    } catch {
-        showError("Could not reach the server to load messages.");
+    } catch (err) {
+        showError("Could not load messages for this conversation.");
     }
+    renderConversationList();
+    renderActiveMessages();
+    messageInput.focus();
 }
 
 async function deleteConversation(id) {
@@ -145,22 +133,26 @@ async function deleteConversation(id) {
     try {
         const response = await fetch(`/conversations/${id}`, { method: "DELETE" });
         if (!response.ok) {
-            showError("Could not delete conversation.");
+            const data = await response.json().catch(() => ({}));
+            showError(data.detail || "Could not delete conversation.");
             return;
         }
-        conversations = conversations.filter((c) => c.id !== id);
-        if (conversations.length === 0) {
-            await createConversation();
-            return;
-        }
-        if (activeConversationId === id) {
-            await selectConversation(conversations[0].id);
-            return;
-        }
-        renderConversationList();
-    } catch {
-        showError("Could not reach the server to delete conversation.");
+    } catch (err) {
+        showError("Could not reach the server to delete the conversation.");
+        return;
     }
+
+    conversations = conversations.filter((c) => c.id !== id);
+    if (conversations.length === 0) {
+        await createConversation();
+        return;
+    }
+    if (activeConversationId === id) {
+        await selectConversation(conversations[0].id);
+        return;
+    }
+    renderConversationList();
+    renderActiveMessages();
 }
 
 function renderConversationList() {
@@ -207,7 +199,7 @@ function appendMessageElement(role, text, sources = [], timeLabel = "Just now") 
     bubble.className = `message ${role}`;
 
     const textEl = document.createElement("div");
-    textEl.textContent = text;
+    textEl.textContent = text; // textContent prevents HTML/script injection
     bubble.appendChild(textEl);
 
     if (role === "assistant" && Array.isArray(sources) && sources.length > 0) {
@@ -277,25 +269,31 @@ function autoResizeInput() {
     messageInput.style.height = `${Math.min(messageInput.scrollHeight, 110)}px`;
 }
 
-// ===== KNOWLEDGE BASE DOCUMENTS TABLE (SQLite via /documents API) =====
+// ===== KNOWLEDGE BASE DOCUMENTS TABLE =====
 async function refreshDocuments() {
     try {
         const response = await fetch("/documents");
-        if (!response.ok) return;
+        if (!response.ok) {
+            return;
+        }
 
         const data = await response.json();
-        const items = Array.isArray(data.items) ? data.items : [];
+        const docs = Array.isArray(data.documents) ? data.documents : [];
+        const indexedSet = new Set(
+            Array.isArray(data.indexed_sources) ? data.indexed_sources : []
+        );
+
         docsList.innerHTML = "";
 
-        if (items.length === 0) {
+        if (docs.length === 0) {
             const emptyEl = document.createElement("div");
             emptyEl.className = "docs-empty";
-            emptyEl.textContent = "No documents uploaded yet. Drop a file above to start.";
+            emptyEl.textContent = "No PDFs uploaded yet. Drop a file above to start.";
             docsList.appendChild(emptyEl);
             return;
         }
 
-        items.forEach((doc) => {
+        docs.forEach((filename) => {
             const row = document.createElement("div");
             row.className = "doc-row";
 
@@ -304,45 +302,37 @@ async function refreshDocuments() {
 
             const icon = document.createElement("span");
             icon.className = "doc-file-icon";
-            const extLabel = (doc.file_type || getFileExtension(doc.filename))
-                .replace(".", "")
-                .toUpperCase();
-            icon.textContent = extLabel || "DOC";
+            icon.textContent = "PDF";
             nameCell.appendChild(icon);
 
             const nameEl = document.createElement("span");
             nameEl.className = "doc-file-name";
-            nameEl.textContent = doc.filename;
-            nameEl.title = doc.filename;
+            nameEl.textContent = filename;
+            nameEl.title = filename;
             nameCell.appendChild(nameEl);
             row.appendChild(nameCell);
 
-            const isProcessed = doc.processing_status === "processed";
+            const isIndexed = indexedSet.has(filename);
             const badge = document.createElement("span");
-            badge.className = `doc-status-badge ${isProcessed ? "indexed" : "unindexed"}`;
-            badge.textContent =
-                doc.processing_status === "processed"
-                    ? "Indexed"
-                    : doc.processing_status === "failed"
-                    ? "Failed"
-                    : "Uploaded";
+            badge.className = `doc-status-badge ${isIndexed ? "indexed" : "unindexed"}`;
+            badge.textContent = isIndexed ? "Indexed" : "Re-upload";
             row.appendChild(badge);
 
             const addedEl = document.createElement("span");
             addedEl.className = "doc-added";
-            addedEl.textContent = formatTime(doc.created_at);
+            addedEl.textContent = isIndexed ? "Ready" : "Pending";
             row.appendChild(addedEl);
 
             const deleteBtn = document.createElement("button");
             deleteBtn.type = "button";
             deleteBtn.className = "doc-delete-btn";
             deleteBtn.textContent = "Delete";
-            deleteBtn.addEventListener("click", () => deleteDocument(doc.filename));
+            deleteBtn.addEventListener("click", () => deleteDocument(filename));
             row.appendChild(deleteBtn);
 
             docsList.appendChild(row);
         });
-    } catch {
+    } catch (err) {
         // Ignore transient status refresh errors
     }
 }
@@ -360,17 +350,18 @@ async function deleteDocument(filename) {
         }
         showUploadStatus(`Removed: ${filename}`, false);
         await refreshDocuments();
-    } catch {
+    } catch (err) {
         showError("Could not reach the server to remove the file.");
     }
 }
 
-async function uploadDocumentFile(file) {
-    if (!file) return;
+async function uploadPdfFile(file) {
+    if (!file) {
+        return;
+    }
 
-    const ext = getFileExtension(file.name);
-    if (!SUPPORTED_EXTENSIONS.has(ext)) {
-        showError(`Unsupported file type '${ext || "unknown"}'.`);
+    if (!file.name.toLowerCase().endsWith(".pdf")) {
+        showError("Only .pdf files are supported right now.");
         return;
     }
 
@@ -388,16 +379,19 @@ async function uploadDocumentFile(file) {
         });
 
         const data = await response.json().catch(() => ({}));
+
         if (!response.ok) {
             uploadStatus.classList.add("hidden");
             showError(data.detail || `Upload failed (${response.status}).`);
             return;
         }
 
-        const chunkCount = data.chunks_indexed ?? data.chunks_stored ?? 0;
-        showUploadStatus(`Ready! Indexed ${data.filename} (${chunkCount} chunks).`, true);
+        showUploadStatus(
+            `Ready! Indexed ${data.filename} (${data.chunks_indexed} chunks).`,
+            true
+        );
         await refreshDocuments();
-    } catch {
+    } catch (err) {
         uploadStatus.classList.add("hidden");
         showError("Could not reach the server to upload the file.");
     } finally {
@@ -406,7 +400,7 @@ async function uploadDocumentFile(file) {
     }
 }
 
-// ===== UPLOAD EVENTS =====
+// ===== UPLOAD EVENTS (Click, + Add New, Drag & Drop) =====
 dropZone.addEventListener("click", () => pdfInput.click());
 addNewBtn.addEventListener("click", () => pdfInput.click());
 dropZone.addEventListener("keydown", (event) => {
@@ -428,11 +422,12 @@ dropZone.addEventListener("dragleave", () => {
 dropZone.addEventListener("drop", (event) => {
     event.preventDefault();
     dropZone.classList.remove("dragover");
-    uploadDocumentFile(event.dataTransfer.files[0]);
+    const droppedFile = event.dataTransfer.files[0];
+    uploadPdfFile(droppedFile);
 });
 
 pdfInput.addEventListener("change", () => {
-    uploadDocumentFile(pdfInput.files[0]);
+    uploadPdfFile(pdfInput.files[0]);
 });
 
 // ===== CHAT SUBMIT =====
@@ -441,13 +436,25 @@ chatForm.addEventListener("submit", async (event) => {
     clearError();
 
     const message = messageInput.value.trim();
-    if (!message) return;
-
-    if (!getActiveConversation()) {
-        await createConversation();
+    if (!message) {
+        return;
     }
-    const activeConv = getActiveConversation();
+
+    let activeConv = getActiveConversation();
+    if (!activeConv) {
+        await createConversation();
+        activeConv = getActiveConversation();
+        if (!activeConv) {
+            return;
+        }
+    }
     const nowIso = new Date().toISOString();
+
+    // History sent to backend (excludes the new message we are sending now)
+    const historyPayload = activeConv.messages.map((m) => ({
+        role: m.role,
+        text: m.text,
+    }));
 
     appendMessageElement("user", message, [], formatTime(nowIso));
     messageInput.value = "";
@@ -460,33 +467,43 @@ chatForm.addEventListener("submit", async (event) => {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
                 message,
-                conversation_id: activeConv ? activeConv.id : null,
+                history: historyPayload,
+                conversation_id: activeConv.id,
             }),
         });
 
         const data = await response.json().catch(() => ({}));
+
         if (!response.ok) {
-            showError(data.detail || `Request failed with status ${response.status}.`);
+            const errorText =
+                data.detail || `Request failed with status ${response.status}.`;
+            showError(errorText);
             return;
         }
 
         const replyIso = new Date().toISOString();
-        const replyText = data.reply ?? data.answer ?? "";
         const sources = data.sources || [];
-        appendMessageElement("assistant", replyText, sources, formatTime(replyIso));
+        appendMessageElement("assistant", data.reply, sources, formatTime(replyIso));
 
-        if (activeConv) {
-            if (activeConv.messages.length === 0 && (activeConv.title === "New Chat" || activeConv.title === "New Conversation")) {
-                activeConv.title = message.length > 40 ? `${message.slice(0, 40)}...` : message;
-            }
-            activeConv.messages.push({ role: "user", text: message, timestamp: nowIso });
-            activeConv.messages.push({ role: "assistant", text: replyText, sources, timestamp: replyIso });
-            activeConv.updatedAt = replyIso;
-
-            conversations.sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt));
-            renderConversationList();
+        // Update chat title from the first question (matches backend auto-title)
+        if (
+            activeConv.messages.length === 0 &&
+            (activeConv.title === "New Chat" || activeConv.title === "New Conversation")
+        ) {
+            activeConv.title = message.length > 28 ? `${message.slice(0, 28)}...` : message;
         }
-    } catch {
+
+        activeConv.messages.push({ role: "user", text: message, timestamp: nowIso });
+        activeConv.messages.push({
+            role: "model",
+            text: data.reply,
+            sources,
+            timestamp: replyIso,
+        });
+        activeConv.updatedAt = replyIso;
+
+        renderConversationList();
+    } catch (err) {
         showError("Could not reach the server. Make sure FastAPI is running.");
     } finally {
         setLoading(false);
@@ -508,10 +525,29 @@ mobileToggleBtn.addEventListener("click", () => {
     document.querySelector(".knowledge-panel").scrollIntoView({ behavior: "smooth" });
 });
 
-// ===== HISTORY DRAWER =====
+// ===== INIT =====
+loadConversationsFromServer();
+refreshDocuments();
+
+// ===== HISTORY DRAWER ("Today", "Yesterday", "X days ago") =====
+function getConversationTimestamp(conv) {
+    if (conv.updatedAt) {
+        return conv.updatedAt;
+    }
+    if (Array.isArray(conv.messages) && conv.messages.length > 0) {
+        const lastMsg = conv.messages[conv.messages.length - 1];
+        if (lastMsg.timestamp) {
+            return lastMsg.timestamp;
+        }
+    }
+    return new Date(conv.id).toISOString();
+}
+
 function formatRelativeTime(isoString) {
     const date = new Date(isoString);
-    if (Number.isNaN(date.getTime())) return "Just now";
+    if (Number.isNaN(date.getTime())) {
+        return "Just now";
+    }
     const diffMs = Date.now() - date.getTime();
     const diffSec = Math.floor(diffMs / 1000);
     const diffMin = Math.floor(diffSec / 60);
@@ -527,7 +563,9 @@ function formatRelativeTime(isoString) {
 
 function getHistoryGroup(isoString) {
     const date = new Date(isoString);
-    if (Number.isNaN(date.getTime())) return "Today";
+    if (Number.isNaN(date.getTime())) {
+        return "Today";
+    }
     const now = new Date();
     const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     const startOfItem = new Date(date.getFullYear(), date.getMonth(), date.getDate());
@@ -544,7 +582,9 @@ function renderHistoryModal(filterText = "") {
     const query = filterText.trim().toLowerCase();
 
     const sorted = [...conversations].sort(
-        (a, b) => new Date(b.updatedAt) - new Date(a.updatedAt)
+        (a, b) =>
+            new Date(getConversationTimestamp(b)) -
+            new Date(getConversationTimestamp(a))
     );
 
     const filtered = query
@@ -567,7 +607,8 @@ function renderHistoryModal(filterText = "") {
     const buckets = { Today: [], Yesterday: [], "Previous 7 Days": [], Older: [] };
 
     filtered.forEach((conv) => {
-        buckets[getHistoryGroup(conv.updatedAt)].push(conv);
+        const groupName = getHistoryGroup(getConversationTimestamp(conv));
+        buckets[groupName].push(conv);
     });
 
     groupOrder.forEach((groupName) => {
@@ -594,7 +635,9 @@ function renderHistoryModal(filterText = "") {
 
             const meta = document.createElement("div");
             meta.className = "history-row-meta";
-            meta.textContent = formatRelativeTime(conv.updatedAt);
+            const msgCount = conv.messages.length;
+            const timeAgo = formatRelativeTime(getConversationTimestamp(conv));
+            meta.textContent = `${timeAgo} · ${msgCount} msg${msgCount === 1 ? "" : "s"}`;
             main.appendChild(meta);
 
             row.appendChild(main);
@@ -645,7 +688,3 @@ document.addEventListener("keydown", (event) => {
         closeHistoryModal();
     }
 });
-
-// ===== INIT =====
-loadConversationsFromServer();
-refreshDocuments();
