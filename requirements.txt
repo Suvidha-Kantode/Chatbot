@@ -2,7 +2,12 @@ python-dotenv
 requests
 fastapi
 uvicorn
+pypdf
 python-multipart
+python-docx
+python-pptx
+sqlalchemy
 chromadb
 pymupdf
-psycopg[binary
+ddgs
+psycopg2-binary

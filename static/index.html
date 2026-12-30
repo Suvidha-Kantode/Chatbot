@@ -5,7 +5,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>LLM Doc Assistant</title>
-    <link rel="stylesheet" href="/static/styles.css?v=4" />
+    <link rel="stylesheet" href="/static/styles.css?v=5" />
 </head>
 
 <body>
@@ -37,7 +37,7 @@
             <div class="nav-group nav-grow">
                 <p class="nav-label">Chat History</p>
                 <ul id="conversation-list" class="conversation-list">
-                    <!-- JS populates previous chats here -->
+                    <!-- JS populates previous chats from SQLite here -->
                 </ul>
             </div>
 
@@ -56,7 +56,8 @@
         <section class="knowledge-panel">
             <h2 class="panel-title">Upload Knowledge</h2>
 
-            <input id="pdf-input" type="file" accept=".pdf,application/pdf" class="hidden" />
+            <input id="pdf-input" type="file"
+                accept=".pdf,.docx,.pptx,.txt,.md,.py,.json,.csv,.html,.css,.js,.yml,.yaml" class="hidden" />
             <div id="drop-zone" class="drop-zone" role="button" tabindex="0">
                 <div class="drop-zone-icon">
                     <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"
@@ -67,7 +68,7 @@
                     </svg>
                 </div>
                 <p class="drop-zone-title">Click to upload or drag and drop</p>
-                <p class="drop-zone-hint">PDF (max. 10MB)</p>
+                <p class="drop-zone-hint">PDF, DOCX, PPTX, TXT, MD &amp; code files (max. 10MB)</p>
             </div>
 
             <div id="upload-status" class="upload-status hidden"></div>
@@ -89,7 +90,7 @@
             </div>
 
             <div id="docs-list" class="docs-list">
-                <!-- JS renders uploaded PDF rows here -->
+                <!-- JS renders uploaded document rows from SQLite here -->
             </div>
         </section>
 
@@ -102,7 +103,7 @@
                         <h1>AI Assistant</h1>
                         <p class="rag-status">
                             <span class="status-dot"></span>
-                            RAG Active
+                            RAG + SQLite Active
                         </p>
                     </div>
                 </div>
@@ -126,8 +127,7 @@
                 <div class="msg-row assistant">
                     <div class="msg-avatar ai">AI</div>
                     <div class="msg-body">
-                        <div class="message assistant">Hello! Upload a PDF on the left and ask me anything about your
-                            documents.</div>
+                        <div class="message assistant">Hello! Upload a document on the left or ask me anything—your conversations are saved in SQLite.</div>
                         <span class="msg-time">Just now</span>
                     </div>
                 </div>
@@ -164,7 +164,7 @@
         </aside>
     </div>
 
-    <script src="/static/app.js?v=4"></script>
+    <script src="/static/app.js?v=5"></script>
 </body>
 
 </html>

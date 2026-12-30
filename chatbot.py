@@ -79,7 +79,6 @@ class ChatBot:
     def set_documents(self, docs_text: str) -> None:
         self.doc_context = docs_text
 
- 
     def _call_api(self) -> dict:
         full_instruction = (
             f"{self.system_instruction}\n"
