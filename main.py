@@ -291,7 +291,7 @@ def chat_endpoint(request: ChatRequest) -> ChatResponse:
     conv_id = request.conversation_id
     if conv_id is None or history_service.get_conversation(conv_id) is None:
         convs = history_service.list_conversations()
-        if convs:
+        if request.history and convs:
             conv_id = convs[0]["id"]
         else:
             conv_id = history_service.create_conversation(clean_message[:30])["id"]

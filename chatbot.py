@@ -118,11 +118,16 @@ class ChatBot:
         self.history.append({"role": "user", "parts": [{"text": user_message}]})
 
         try:
-            data = self._call_api()
-            parts = data["candidates"][0]["content"]["parts"]
+            parts = []
+            for _ in range(4):
+                data = self._call_api()
+                parts = data["candidates"][0]["content"]["parts"]
+                call_part = next((p for p in parts if "functionCall" in p), None)
 
-            if "functionCall" in parts[0]:
-                call = parts[0]["functionCall"]
+                if not call_part:
+                    break
+
+                call = call_part["functionCall"]
                 fn_name = call["name"]
                 args = call.get("args", {})
                 fn = TOOL_FUNCTIONS.get(fn_name)
@@ -143,10 +148,12 @@ class ChatBot:
                         ],
                     }
                 )
-                data = self._call_api()
-                parts = data["candidates"][0]["content"]["parts"]
 
-            reply = parts[0]["text"]
+            text_parts = [p["text"] for p in parts if "text" in p]
+            reply = "\n".join(text_parts).strip()
+            if not reply:
+                raise ValueError("Empty text response from AI")
+
             self.history.append({"role": "model", "parts": [{"text": reply}]})
             return reply
         except requests.exceptions.Timeout:
