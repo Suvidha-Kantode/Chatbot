@@ -328,8 +328,8 @@ def chat(request: ChatRequest, db: Session = Depends(get_db)) -> ChatResponse:
         conversation_id=ctx["conversation_id"],
         reply=answer,
         answer=answer,
-        sources=ctx["sources"],
-        retrieval_mode=ctx["retrieval_mode"],
+        sources=sources,
+        retrieval_mode=retrieval_mode,
     )
 
 
@@ -384,4 +384,8 @@ def chat_stream(request: ChatRequest, db: Session = Depends(get_db)) -> Streamin
             )
         yield f"data: {json.dumps({'type': 'done', 'conversation_id': conversation_id, 'sources': sources})}\n\n"
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
