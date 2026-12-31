@@ -197,8 +197,6 @@ def save_document_chunks(
 
     document.processing_status = "processed"
     db.commit()
-    for chunk in saved_chunks:
-        db.refresh(chunk)
 
     return saved_chunks
 

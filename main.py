@@ -1,4 +1,6 @@
+import json
 import os
+from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Dict, List, Literal, Optional
@@ -23,6 +25,8 @@ from vector_store import (
 )
 
 load_dotenv()
+
+_SESSION = requests.Session()
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -78,7 +82,7 @@ def _call_gemini(contents: List[Dict]) -> str:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     payload = {"contents": contents}
 
-    response = requests.post(
+    response = _SESSION.post(
         url,
         params={"key": api_key},
         json=payload,
@@ -110,6 +114,69 @@ def _call_gemini(contents: List[Dict]) -> str:
 def ask_llm(prompt: str) -> str:
     """Single-turn helper (kept in case you want a one-off question)."""
     return _call_gemini([{"role": "user", "parts": [{"text": prompt}]}])
+
+
+def _stream_gemini(contents: List[Dict]) -> Iterator[str]:
+    """Stream text chunks from Gemini using Server-Sent Events."""
+    api_key = os.getenv("LLM_API_KEY", "").strip()
+    model = os.getenv("LLM_MODEL", "gemini-2.5-flash").strip()
+
+    if not api_key:
+        raise ValueError("LLM_API_KEY is missing in .env")
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent"
+    payload = {"contents": contents}
+
+    try:
+        response = _SESSION.post(
+            url,
+            params={"key": api_key, "alt": "sse"},
+            json=payload,
+            timeout=60,
+            stream=True,
+        )
+    except requests.Timeout:
+        raise RuntimeError("Gemini API request timed out. Please try again.") from None
+    except requests.RequestException:
+        raise RuntimeError(
+            "Could not connect to the Gemini API. Check your internet connection."
+        ) from None
+
+    if not response.ok:
+        detail = response.reason
+        try:
+            err_data = response.json()
+            detail = err_data.get("error", {}).get("message", detail)
+        except ValueError:
+            pass
+        response.close()
+        raise RuntimeError(f"Gemini API error ({response.status_code}): {detail}")
+
+    try:
+        for raw_line in response.iter_lines(decode_unicode=True):
+            if not raw_line or not raw_line.startswith("data:"):
+                continue
+            data_str = raw_line[5:].strip()
+            if not data_str or data_str == "[DONE]":
+                continue
+            try:
+                chunk_data = json.loads(data_str)
+            except ValueError:
+                continue
+            candidates = chunk_data.get("candidates") or []
+            if not candidates:
+                continue
+            parts = candidates[0].get("content", {}).get("parts") or []
+            text = "".join(part.get("text", "") for part in parts if "text" in part)
+            if text:
+                yield text
+    finally:
+        response.close()
+
+
+def stream_llm(prompt: str) -> Iterator[str]:
+    """Stream a single-turn text prompt reply from Gemini."""
+    return _stream_gemini([{"role": "user", "parts": [{"text": prompt}]}])
 
 
 def _build_rag_prompt(

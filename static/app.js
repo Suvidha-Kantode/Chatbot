@@ -219,6 +219,7 @@ function appendMessageElement(role, text, sources = [], timeLabel = "Just now") 
     row.appendChild(body);
     chatMessages.appendChild(row);
     chatMessages.scrollTop = chatMessages.scrollHeight;
+    return { row, bubble, textEl };
 }
 
 function renderActiveMessages() {
@@ -462,7 +463,7 @@ chatForm.addEventListener("submit", async (event) => {
     setLoading(true);
 
     try {
-        const response = await fetch("/chat", {
+        const response = await fetch("/chat/stream", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -472,18 +473,89 @@ chatForm.addEventListener("submit", async (event) => {
             }),
         });
 
-        const data = await response.json().catch(() => ({}));
-
         if (!response.ok) {
+            const data = await response.json().catch(() => ({}));
             const errorText =
                 data.detail || `Request failed with status ${response.status}.`;
             showError(errorText);
             return;
         }
 
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let replyText = "";
+        let sources = [];
+        let assistantNodes = null;
+        let streamError = null;
+
+        while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+
+            buffer += decoder.decode(value, { stream: true });
+            const events = buffer.split("\n\n");
+            buffer = events.pop() || "";
+
+            for (const rawEvent of events) {
+                const line = rawEvent
+                    .split("\n")
+                    .find((l) => l.startsWith("data:"));
+                if (!line) continue;
+
+                let payload;
+                try {
+                    payload = JSON.parse(line.slice(5).trim());
+                } catch {
+                    continue;
+                }
+
+                if (payload.type === "meta") {
+                    sources = payload.sources || [];
+                } else if (payload.type === "delta" && payload.text) {
+                    if (!assistantNodes) {
+                        setLoading(false);
+                        assistantNodes = appendMessageElement(
+                            "assistant",
+                            "",
+                            [],
+                            formatTime(new Date().toISOString())
+                        );
+                    }
+                    replyText += payload.text;
+                    assistantNodes.textEl.textContent = replyText;
+                    chatMessages.scrollTop = chatMessages.scrollHeight;
+                } else if (payload.type === "error") {
+                    streamError = payload.detail || "Streaming error.";
+                } else if (payload.type === "done") {
+                    sources = payload.sources || sources;
+                }
+            }
+        }
+
+        if (streamError) {
+            if (assistantNodes && !replyText) {
+                assistantNodes.row.remove();
+            }
+            showError(streamError);
+            return;
+        }
+
+        if (!assistantNodes) {
+            assistantNodes = appendMessageElement(
+                "assistant",
+                replyText,
+                sources,
+                formatTime(new Date().toISOString())
+            );
+        } else if (Array.isArray(sources) && sources.length > 0) {
+            const sourcesEl = document.createElement("div");
+            sourcesEl.className = "sources";
+            sourcesEl.textContent = `Sources: ${sources.join(", ")}`;
+            assistantNodes.bubble.appendChild(sourcesEl);
+        }
+
         const replyIso = new Date().toISOString();
-        const sources = data.sources || [];
-        appendMessageElement("assistant", data.reply, sources, formatTime(replyIso));
 
         // Update chat title from the first question (matches backend auto-title)
         if (
@@ -496,7 +568,7 @@ chatForm.addEventListener("submit", async (event) => {
         activeConv.messages.push({ role: "user", text: message, timestamp: nowIso });
         activeConv.messages.push({
             role: "model",
-            text: data.reply,
+            text: replyText,
             sources,
             timestamp: replyIso,
         });
