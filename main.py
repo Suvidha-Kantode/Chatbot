@@ -13,6 +13,8 @@ from pydantic import BaseModel, Field
 
 from database.connection import init_db
 from history import history_service
+from database import crud
+from database.connection import SessionLocal
 from history.routes import router as history_router
 from vector_store import (
     delete_source,
@@ -224,6 +226,14 @@ async def upload_pdf(file: UploadFile = File(...)) -> Dict[str, object]:
         raise HTTPException(
             status_code=400,
             detail="No readable text found in this PDF (it may be a scanned image).",
+        )
+    with SessionLocal() as db:
+        crud.create_document(
+            db,
+            filename=safe_filename,
+            file_type="pdf",
+            file_path=str(destination),
+            processing_status="processed",
         )
 
     return {
