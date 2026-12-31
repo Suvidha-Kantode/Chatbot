@@ -1,4 +1,5 @@
 import os
+import time 
 from datetime import date
 import requests
 from search import web_search
@@ -67,6 +68,7 @@ class ChatBot:
         self.max_output_tokens = max_output_tokens
         self.max_history = max_history
         self.history: list[dict] = []
+        self.session = requests.Session()
         self.doc_context: str = ""
         self.url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
@@ -85,12 +87,30 @@ class ChatBot:
             f"Today's date is {date.today().isoformat()}. "
             "For any current or upcoming events, dates, or news, always use web_search."
         )
-        if self.doc_context:
-            full_instruction += (
-                "\n\nUse the following uploaded folder files to answer "
-                "the user's questions when relevant:\n"
-                + self.doc_context
+        payload = {
+            "system_instruction": {
+                "parts": [{"text": full_instruction}]
+            },
+            "contents": self.history[-self.max_history :],
+            "tools": TOOLS,
+            "generationConfig": {
+                "temperature": self.temperature,
+                "maxOutputTokens": self.max_output_tokens,
+            },
+        }
+        for attempt in range(3):
+            response = self.session.post(
+                self.url,
+                params={"key": self.api_key},
+                json=payload,
+                timeout=30,
             )
+            if response.status_code == 503 and attempt < 2:
+                time.sleep(1.5)
+                continue
+            response.raise_for_status()
+            return response.json()
+        return {}
 
         payload = {
             "system_instruction": {
@@ -158,9 +178,9 @@ class ChatBot:
         except requests.exceptions.Timeout:
             del self.history[start_len:]
             return "Sorry, the request timed out. Please try again."
-        except requests.exceptions.RequestException as err:
+        except requests.exceptions.RequestException:
             del self.history[start_len:]
-            return f"API/Network error: {err}"
+            return "Sorry, the AI service is temporarily unavailable. Please try again in a moment."
         except (KeyError, IndexError, ValueError):
             del self.history[start_len:]
             return "Sorry, I received an unexpected response format from the AI."
