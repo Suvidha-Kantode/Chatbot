@@ -87,6 +87,13 @@ class ChatBot:
             f"Today's date is {date.today().isoformat()}. "
             "For any current or upcoming events, dates, or news, always use web_search."
         )
+        if self.doc_context:
+            full_instruction += (
+                "\n\nUse the following uploaded document excerpts as context. "
+                "If the document only lists questions (like a question bank) "
+                "without answers, answer those questions yourself using your own knowledge:\n"
+                + self.doc_context
+            )
         payload = {
             "system_instruction": {
                 "parts": [{"text": full_instruction}]
