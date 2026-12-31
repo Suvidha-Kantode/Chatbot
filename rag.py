@@ -1,12 +1,23 @@
 import math
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 
 import requests
 from dotenv import load_dotenv
 
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
 load_dotenv()
+
+_SESSION = requests.Session()
+_EMBED_BATCH_SIZE = 100
+_EMBED_MAX_WORKERS = 4
 
 DOCS_DIR = Path(__file__).resolve().parent / "docs"
 KEYWORD_EXTENSIONS = {".txt", ".md"}
@@ -38,7 +49,7 @@ def chunk_text(text: str, chunk_size: int = 1000, overlap: int = 150) -> list[st
     return chunks
 
 
-def get_embedding(text: str, task_type: str = "RETRIEVAL_DOCUMENT") -> list[float]:
+def _get_embed_config() -> tuple[str, str]:
     api_key = os.getenv("LLM_API_KEY", "").strip()
     model = (
         os.getenv("EMBEDDING_MODEL")
@@ -49,19 +60,33 @@ def get_embedding(text: str, task_type: str = "RETRIEVAL_DOCUMENT") -> list[floa
     if not api_key:
         raise ValueError("LLM_API_KEY is missing in .env")
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:embedContent"
+    return api_key, model
+
+
+@lru_cache(maxsize=128)
+def _cached_query_embedding(text: str, model: str) -> tuple[float, ...]:
+    return tuple(_request_single_embedding(text, "RETRIEVAL_QUERY", model))
+
+
+def _request_single_embedding(
+    text: str, task_type: str, model: str | None = None
+) -> list[float]:
+    api_key, default_model = _get_embed_config()
+    embed_model = model or default_model
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{embed_model}:embedContent"
     headers = {
         "x-goog-api-key": api_key,
         "Content-Type": "application/json",
     }
     payload = {
-        "model": f"models/{model}",
+        "model": f"models/{embed_model}",
         "content": {"parts": [{"text": text}]},
         "taskType": task_type,
     }
 
     try:
-        response = requests.post(
+        response = _SESSION.post(
             url,
             headers=headers,
             json=payload,
@@ -98,6 +123,108 @@ def get_embedding(text: str, task_type: str = "RETRIEVAL_DOCUMENT") -> list[floa
     return values
 
 
+def get_embedding(text: str, task_type: str = "RETRIEVAL_DOCUMENT") -> list[float]:
+    if task_type == "RETRIEVAL_QUERY":
+        _, model = _get_embed_config()
+        return list(_cached_query_embedding(text, model))
+    return _request_single_embedding(text, task_type)
+
+
+def _embed_batch(
+    batch: list[str], task_type: str, model: str, api_key: str
+) -> list[list[float]]:
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:batchEmbedContents"
+    headers = {
+        "x-goog-api-key": api_key,
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "requests": [
+            {
+                "model": f"models/{model}",
+                "content": {"parts": [{"text": text}]},
+                "taskType": task_type,
+            }
+            for text in batch
+        ]
+    }
+
+    try:
+        response = _SESSION.post(
+            url,
+            headers=headers,
+            json=payload,
+            timeout=60,
+        )
+    except requests.Timeout:
+        raise RuntimeError("Gemini batch embedding request timed out. Please try again.") from None
+    except requests.RequestException:
+        raise RuntimeError(
+            "Could not connect to the Gemini embedding API. Check your internet connection."
+        ) from None
+
+    if not response.ok:
+        error_message = "Batch embedding request failed."
+        try:
+            error_data = response.json()
+            if isinstance(error_data, dict):
+                error_message = error_data.get("error", {}).get("message", error_message)
+        except ValueError:
+            error_message = response.text.strip()[:300] or error_message
+
+        error_message = error_message.replace(api_key, "[REDACTED]")
+        raise RuntimeError(f"Gemini embedding error ({response.status_code}): {error_message}")
+
+    try:
+        data = response.json()
+    except ValueError:
+        raise RuntimeError("Gemini embedding API returned invalid JSON.") from None
+
+    embeddings = data.get("embeddings")
+    if not isinstance(embeddings, list) or len(embeddings) != len(batch):
+        raise RuntimeError("Gemini batch embedding API returned unexpected vector count.")
+
+    vectors: list[list[float]] = []
+    for item in embeddings:
+        values = item.get("values") if isinstance(item, dict) else None
+        if not values or not isinstance(values, list):
+            raise RuntimeError("Gemini batch embedding API returned an empty embedding vector.")
+        vectors.append(values)
+
+    return vectors
+
+
+def get_embeddings_batch(
+    texts: list[str],
+    task_type: str = "RETRIEVAL_DOCUMENT",
+    batch_size: int = _EMBED_BATCH_SIZE,
+    max_workers: int = _EMBED_MAX_WORKERS,
+) -> list[list[float]]:
+    """Embed many texts via Gemini batchEmbedContents with bounded thread concurrency."""
+    if not texts:
+        return []
+
+    api_key, model = _get_embed_config()
+    batches = [texts[i : i + batch_size] for i in range(0, len(texts), batch_size)]
+
+    if len(batches) == 1:
+        return _embed_batch(batches[0], task_type, model, api_key)
+
+    workers = min(max_workers, len(batches))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        results = list(
+            executor.map(
+                lambda b: _embed_batch(b, task_type, model, api_key),
+                batches,
+            )
+        )
+
+    all_vectors: list[list[float]] = []
+    for group in results:
+        all_vectors.extend(group)
+    return all_vectors
+
+
 def cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
     dot_product = sum(a * b for a, b in zip(vec_a, vec_b))
     magnitude_a = math.sqrt(sum(a * a for a in vec_a))
@@ -116,6 +243,27 @@ def retrieve_top_chunks(
         return []
 
     question_embedding = get_embedding(question, task_type="RETRIEVAL_QUERY")
+
+    if np is not None:
+        q_vec = np.asarray(question_embedding, dtype=np.float32)
+        q_norm = float(np.linalg.norm(q_vec))
+        if q_norm == 0.0:
+            return [{**item, "score": 0.0} for item in chunks[:top_k]]
+        q_unit = q_vec / q_norm
+
+        matrix = np.asarray([item["embedding"] for item in chunks], dtype=np.float32)
+        norms = np.linalg.norm(matrix, axis=1)
+        scores = np.zeros(len(chunks), dtype=np.float32)
+        valid = norms > 0
+        scores[valid] = (matrix[valid] @ q_unit) / norms[valid]
+
+        k = min(top_k, len(chunks))
+        top_indices = np.argpartition(scores, -k)[-k:]
+        top_indices = top_indices[np.argsort(scores[top_indices])[::-1]]
+        return [
+            {**chunks[int(idx)], "score": round(float(scores[int(idx)]), 4)}
+            for idx in top_indices
+        ]
 
     scored: list[tuple[float, dict]] = []
     for item in chunks:

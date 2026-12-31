@@ -1,4 +1,6 @@
+import json
 import os
+from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Dict, List, Literal, Optional
@@ -7,7 +9,7 @@ from chatbot import ChatBot
 import requests
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -25,6 +27,8 @@ from vector_store import (
 )
 
 load_dotenv()
+
+_SESSION = requests.Session()
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -80,7 +84,7 @@ def _call_gemini(contents: List[Dict]) -> str:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     payload = {"contents": contents}
 
-    response = requests.post(
+    response = _SESSION.post(
         url,
         params={"key": api_key},
         json=payload,
@@ -112,6 +116,69 @@ def _call_gemini(contents: List[Dict]) -> str:
 def ask_llm(prompt: str) -> str:
     """Single-turn helper (kept in case you want a one-off question)."""
     return _call_gemini([{"role": "user", "parts": [{"text": prompt}]}])
+
+
+def _stream_gemini(contents: List[Dict]) -> Iterator[str]:
+    """Stream text chunks from Gemini using Server-Sent Events."""
+    api_key = os.getenv("LLM_API_KEY", "").strip()
+    model = os.getenv("LLM_MODEL", "gemini-2.5-flash").strip()
+
+    if not api_key:
+        raise ValueError("LLM_API_KEY is missing in .env")
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent"
+    payload = {"contents": contents}
+
+    try:
+        response = _SESSION.post(
+            url,
+            params={"key": api_key, "alt": "sse"},
+            json=payload,
+            timeout=60,
+            stream=True,
+        )
+    except requests.Timeout:
+        raise RuntimeError("Gemini API request timed out. Please try again.") from None
+    except requests.RequestException:
+        raise RuntimeError(
+            "Could not connect to the Gemini API. Check your internet connection."
+        ) from None
+
+    if not response.ok:
+        detail = response.reason
+        try:
+            err_data = response.json()
+            detail = err_data.get("error", {}).get("message", detail)
+        except ValueError:
+            pass
+        response.close()
+        raise RuntimeError(f"Gemini API error ({response.status_code}): {detail}")
+
+    try:
+        for raw_line in response.iter_lines(decode_unicode=True):
+            if not raw_line or not raw_line.startswith("data:"):
+                continue
+            data_str = raw_line[5:].strip()
+            if not data_str or data_str == "[DONE]":
+                continue
+            try:
+                chunk_data = json.loads(data_str)
+            except ValueError:
+                continue
+            candidates = chunk_data.get("candidates") or []
+            if not candidates:
+                continue
+            parts = candidates[0].get("content", {}).get("parts") or []
+            text = "".join(part.get("text", "") for part in parts if "text" in part)
+            if text:
+                yield text
+    finally:
+        response.close()
+
+
+def stream_llm(prompt: str) -> Iterator[str]:
+    """Stream a single-turn text prompt reply from Gemini."""
+    return _stream_gemini([{"role": "user", "parts": [{"text": prompt}]}])
 
 
 def _build_rag_prompt(
@@ -262,22 +329,42 @@ def remove_document(filename: str) -> Dict[str, object]:
     }
 
 
-@app.post("/chat", response_model=ChatResponse)
-def chat_endpoint(request: ChatRequest) -> ChatResponse:
-    """Handle multi-turn RAG chat requests using ChromaDB + ChatBot + SQLite history."""
+_TRIVIAL_GREETINGS = {
+    "hi",
+    "hello",
+    "hey",
+    "thanks",
+    "thank you",
+    "ok",
+    "okay",
+    "bye",
+}
+
+
+def _is_trivial_greeting(text: str) -> bool:
+    normalized = " ".join(text.lower().strip("!?., ").split())
+    return normalized in _TRIVIAL_GREETINGS
+
+
+def _prepare_chat_bot(
+    request: ChatRequest,
+) -> tuple[str, dict | None, list[str], list[Citation], str, ChatBot]:
     clean_message = request.message.strip()
     if not clean_message:
         raise HTTPException(status_code=400, detail="Message cannot be empty.")
 
     conv = None
-    if request.conversation_id is not None:
+    # Skip remote DB read before streaming when the client already sent history
+    if request.conversation_id is not None and not request.history:
         conv = history_service.get_conversation(request.conversation_id)
         if conv is None:
             raise HTTPException(status_code=404, detail="Conversation not found.")
 
     try:
-        has_documents = get_indexed_count() > 0
-        matches = semantic_search(clean_message, top_k=4) if has_documents else []
+        if _is_trivial_greeting(clean_message):
+            matches = []
+        else:
+            matches = semantic_search(clean_message, top_k=4)
     except ValueError as err:
         raise HTTPException(status_code=500, detail=str(err))
     except requests.Timeout:
@@ -321,9 +408,21 @@ def chat_endpoint(request: ChatRequest) -> ChatResponse:
         )
         bot.set_documents(doc_text)
 
-    reply = bot.ask(clean_message)
+    return clean_message, conv, sources, citations, retrieval_mode, bot
 
-    saved_conversation_id = request.conversation_id
+
+def _save_chat_turn(
+    conv: dict | None,
+    clean_message: str,
+    reply: str,
+    fallback_conversation_id: int | None,
+) -> int | None:
+    saved_conversation_id = fallback_conversation_id
+    if conv is None and fallback_conversation_id is not None:
+        history_service.add_message(fallback_conversation_id, "user", clean_message)
+        history_service.add_message(fallback_conversation_id, "assistant", reply)
+        return fallback_conversation_id
+
     if conv is None:
         convs = history_service.list_conversations()
         if convs:
@@ -340,12 +439,67 @@ def chat_endpoint(request: ChatRequest) -> ChatResponse:
             history_service.rename_conversation(conv["id"], title)
         saved_conversation_id = conv["id"]
 
+    return saved_conversation_id
+
+
+@app.post("/chat", response_model=ChatResponse)
+def chat_endpoint(request: ChatRequest) -> ChatResponse:
+    """Handle multi-turn RAG chat requests using ChromaDB + ChatBot + SQLite history."""
+    clean_message, conv, sources, citations, retrieval_mode, bot = _prepare_chat_bot(request)
+    reply = bot.ask(clean_message)
+    saved_conversation_id = _save_chat_turn(conv, clean_message, reply, request.conversation_id)
+
     return ChatResponse(
         reply=reply,
         sources=sources,
         citations=citations,
         retrieval_mode=retrieval_mode,
         conversation_id=saved_conversation_id,
+    )
+
+
+@app.post("/chat/stream")
+def chat_stream_endpoint(request: ChatRequest) -> StreamingResponse:
+    """Stream RAG + tool-calling chat replies as Server-Sent Events."""
+    if not request.message.strip():
+        raise HTTPException(status_code=400, detail="Message cannot be empty.")
+
+    def event_generator():
+        try:
+            clean_message, conv, sources, _citations, retrieval_mode, bot = _prepare_chat_bot(
+                request
+            )
+        except HTTPException as exc:
+            yield f"data: {json.dumps({'type': 'error', 'detail': exc.detail})}\n\n"
+            return
+
+        meta_payload = {
+            "type": "meta",
+            "conversation_id": conv["id"] if conv is not None else request.conversation_id,
+            "sources": sources,
+            "retrieval_mode": retrieval_mode,
+        }
+        yield f"data: {json.dumps(meta_payload)}\n\n"
+
+        chunks: list[str] = []
+        for delta in bot.stream_ask(clean_message):
+            chunks.append(delta)
+            yield f"data: {json.dumps({'type': 'delta', 'text': delta})}\n\n"
+
+        reply = "".join(chunks).strip()
+        if not reply:
+            yield f"data: {json.dumps({'type': 'error', 'detail': 'Gemini API returned an empty answer.'})}\n\n"
+            return
+
+        saved_conversation_id = _save_chat_turn(
+            conv, clean_message, reply, request.conversation_id
+        )
+        yield f"data: {json.dumps({'type': 'done', 'conversation_id': saved_conversation_id, 'sources': sources})}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
 

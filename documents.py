@@ -36,9 +36,17 @@ def extract_text(filename: str, content: bytes) -> str:
         text = content.decode("utf-8", errors="replace")
     elif extension == ".pdf":
         try:
-            reader = PdfReader(BytesIO(content))
-            pages = [page.extract_text() or "" for page in reader.pages]
-            text = "\n".join(pages)
+            import pymupdf
+
+            with pymupdf.open(stream=content, filetype="pdf") as doc:
+                text = "\n".join(page.get_text("text") or "" for page in doc)
+        except ImportError:
+            try:
+                reader = PdfReader(BytesIO(content))
+                pages = [page.extract_text() or "" for page in reader.pages]
+                text = "\n".join(pages)
+            except Exception:
+                raise ValueError("Could not read text from the PDF file.") from None
         except Exception:
             raise ValueError("Could not read text from the PDF file.") from None
     elif extension == ".docx":

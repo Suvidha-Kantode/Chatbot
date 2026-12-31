@@ -1,9 +1,10 @@
+import threading
 from pathlib import Path
 from typing import Dict, List
 
 import chromadb
 
-from embeddings import embed_text
+from embeddings import embed_text, embed_texts_batch
 from pdf_utils import UPLOADS_DIR, chunk_pages, extract_pages_from_pdf
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -14,14 +15,22 @@ COLLECTION_NAME = "documents"
 # gemini-embedding-001 matches (~0.65-0.85) and drops unrelated queries (~0.50-0.55).
 MAX_COSINE_DISTANCE = 0.40
 
+_CHROMA_LOCK = threading.Lock()
+_CLIENT = None
+_COLLECTION = None
+
 
 def get_collection():
-    """Open (or create) the persistent ChromaDB collection using cosine distance."""
-    client = chromadb.PersistentClient(path=str(CHROMA_DIR))
-    return client.get_or_create_collection(
-        name=COLLECTION_NAME,
-        metadata={"hnsw:space": "cosine"},
-    )
+    """Open (or reuse) the persistent ChromaDB collection using cosine distance."""
+    global _CLIENT, _COLLECTION
+    with _CHROMA_LOCK:
+        if _COLLECTION is None:
+            _CLIENT = chromadb.PersistentClient(path=str(CHROMA_DIR))
+            _COLLECTION = _CLIENT.get_or_create_collection(
+                name=COLLECTION_NAME,
+                metadata={"hnsw:space": "cosine"},
+            )
+        return _COLLECTION
 
 
 def delete_source(source_name: str) -> None:
@@ -32,39 +41,39 @@ def delete_source(source_name: str) -> None:
     collection.delete(where={"source": source_name})
 
 
-def store_chunks(chunks: List[Dict[str, object]], batch_size: int = 50) -> int:
-    """Embed chunks with Gemini and upsert them into ChromaDB."""
+def store_chunks(chunks: List[Dict[str, object]], batch_size: int = 100) -> int:
+    """Embed chunks with Gemini in batches and upsert them into ChromaDB."""
     if not chunks:
         return 0
 
     collection = get_collection()
+    all_texts = [str(chunk["text"]) for chunk in chunks]
+    all_embeddings = embed_texts_batch(
+        all_texts,
+        task_type="RETRIEVAL_DOCUMENT",
+        batch_size=batch_size,
+    )
 
     total_stored = 0
     for start in range(0, len(chunks), batch_size):
         batch = chunks[start : start + batch_size]
+        batch_embeddings = all_embeddings[start : start + batch_size]
 
-        ids: List[str] = []
-        documents: List[str] = []
-        metadatas: List[Dict[str, object]] = []
-        embeddings: List[List[float]] = []
-
-        for chunk in batch:
-            text = str(chunk["text"])
-            ids.append(str(chunk["id"]))
-            documents.append(text)
-            metadatas.append(
-                {
-                    "source": str(chunk["source"]),
-                    "page": int(chunk["page"]),
-                }
-            )
-            embeddings.append(embed_text(text, task_type="RETRIEVAL_DOCUMENT"))
+        ids = [str(chunk["id"]) for chunk in batch]
+        documents = [str(chunk["text"]) for chunk in batch]
+        metadatas = [
+            {
+                "source": str(chunk["source"]),
+                "page": int(chunk["page"]),
+            }
+            for chunk in batch
+        ]
 
         collection.upsert(
             ids=ids,
             documents=documents,
             metadatas=metadatas,
-            embeddings=embeddings,
+            embeddings=batch_embeddings,
         )
         total_stored += len(ids)
 
